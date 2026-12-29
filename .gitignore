@@ -1,15 +1,10 @@
-**/bin/
-**/obj/
-.vs/
 work/
-*.user
 *.bak
 *.log
 *.sqlite*
 *.csv
 *.txt
-binfo/
-dist/
 *.zip
-!/Volt Windows x64.zip
 /target/
+rust-*.bmp
+rust-*.ready
