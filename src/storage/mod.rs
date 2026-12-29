@@ -1,6 +1,6 @@
 use crate::domain::{Reading, State};
 use chrono::{DateTime, Datelike, FixedOffset, Utc};
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 use std::path::Path;
 const UNIX_EPOCH_TICKS: i64 = 621355968000000000;
 fn ticks(t: DateTime<FixedOffset>) -> i64 {
@@ -139,6 +139,59 @@ impl History {
     ) -> Result<Vec<(State, i64)>> {
         self.0.prepare("SELECT state, COUNT(*) FROM readings WHERE utc_ticks BETWEEN ? AND ? GROUP BY state")?
         .query_map([from.map_or(i64::MIN,ticks),through.map_or(i64::MAX,ticks)],|row|Ok((State::parse(&row.get::<_,String>(0)?),row.get(1)?)))?.collect()
+    }
+    // The watermark and rows must come from the same SQLite snapshot.
+    pub fn session_window(
+        &self,
+        from: Option<DateTime<FixedOffset>>,
+        through: DateTime<FixedOffset>,
+        cursor: Option<(i64, DateTime<FixedOffset>)>,
+        mut accept: impl FnMut(Option<Reading>),
+    ) -> Result<(i64, Option<Reading>)> {
+        let tx = self.0.unchecked_transaction()?;
+        let end = ticks(through);
+        let id: i64 = tx.query_row("SELECT COALESCE(MAX(id),0) FROM readings", [], |row| {
+            row.get(0)
+        })?;
+        let lower = from.map_or(i64::MIN, ticks);
+        let mut start = lower;
+        let mut previous = i64::MIN;
+        if let Some((last, at)) = cursor
+            && last <= id
+            && at <= through
+            && ticks(at) >= lower
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM readings NOT INDEXED WHERE rowid>? AND utc_ticks<?)",
+                params![last, ticks(at)],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            start = ticks(at);
+            previous = last;
+        } else {
+            accept(None);
+        }
+        {
+            let sql = format!(
+                "{SELECT} FROM readings WHERE utc_ticks BETWEEN ?1 AND ?2
+                AND (utc_ticks>?1 OR id>?3) ORDER BY utc_ticks,id"
+            );
+            let mut statement = tx.prepare(&sql)?;
+            for row in statement.query_map(params![start, end, previous], decode)? {
+                accept(Some(row?));
+            }
+        }
+        let first = if from.is_some() {
+            let sql = format!(
+                "{SELECT} FROM readings WHERE utc_ticks BETWEEN ? AND ?
+                ORDER BY utc_ticks,id LIMIT 1"
+            );
+            tx.query_row(&sql, params![lower, end], decode).optional()?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((id, first))
     }
     pub fn after_id(&self, id: i64, mut visit: impl FnMut(Reading)) -> Result<i64> {
         let sql = format!("{SELECT}, id FROM readings WHERE id > ? ORDER BY id");

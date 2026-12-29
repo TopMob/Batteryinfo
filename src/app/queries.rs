@@ -37,6 +37,7 @@ impl Default for Filter {
 #[derive(Default)]
 pub struct Details {
     pub sessions: Vec<Session>,
+    pub spent_mwh: Option<i64>,
     pub totals: [(i64, i64); 2],
     pub health: Health,
     pub log: Vec<Reading>,
@@ -62,40 +63,84 @@ impl HealthCache {
         Ok(self.health.clone())
     }
 }
+#[derive(Default)]
+struct QueryCache {
+    health: HealthCache,
+    windows: [SessionWindow; 4],
+}
+#[derive(Default)]
+struct SessionWindow {
+    cursor: Option<(i64, chrono::DateTime<chrono::FixedOffset>)>,
+    sessions: Sessions,
+}
+impl SessionWindow {
+    fn load(
+        &mut self,
+        db: &History,
+        current: &Reading,
+        filter: Filter,
+        d: &mut Details,
+    ) -> rusqlite::Result<()> {
+        let from = [1, 7, 30]
+            .get(filter.period)
+            .map(|&days| current.time - Duration::days(days));
+        // Taking the cursor also invalidates partial results on a read error.
+        let (id, first) =
+            db.session_window(from, current.time, self.cursor.take(), |row| match row {
+                Some(r) => self.sessions.push(&r, 0),
+                None => self.sessions = Sessions::default(),
+            })?;
+        if let Some(r) = first {
+            self.sessions.trim(&r);
+        } else if from.is_some() {
+            self.sessions = Sessions::default();
+        }
+        self.cursor = Some((id, current.time));
+        let include = |s: &Session| filter.mode == 0 || filter.mode == 1 + s.charging as usize;
+        let mut complete = true;
+        for s in self.sessions.newest() {
+            let t = &mut d.totals[s.charging as usize];
+            let ms = (s.end - s.start).num_milliseconds();
+            t.0 += ms;
+            t.1 = t.1.max(ms);
+            if !s.charging && ms > 0 {
+                match (s.start_mwh, s.end_mwh) {
+                    (Some(a), Some(b)) if a >= b && b >= 0 => {
+                        *d.spent_mwh.get_or_insert(0) += i64::from(a - b)
+                    }
+                    _ => complete = false,
+                }
+            }
+            d.count += usize::from(include(&s));
+        }
+        if !complete {
+            d.spent_mwh = None;
+        }
+        let offset = filter.index.min(d.count.saturating_sub(1) / SIZE) * SIZE;
+        d.sessions = self
+            .sessions
+            .newest()
+            .filter(include)
+            .skip(offset)
+            .take(SIZE)
+            .collect();
+        Ok(())
+    }
+}
 impl Filter {
     pub fn fetch(self, db: &History, current: &Reading) -> rusqlite::Result<Details> {
-        self.cached(db, current, &mut HealthCache::default())
+        self.cached(db, current, &mut QueryCache::default())
     }
     fn cached(
         self,
         db: &History,
         current: &Reading,
-        cache: &mut HealthCache,
+        cache: &mut QueryCache,
     ) -> rusqlite::Result<Details> {
         let mut d = Details::default();
         match self.page {
-            Page::Sessions => {
-                let from = [1, 7, 30]
-                    .get(self.period)
-                    .map(|&days| current.time - Duration::days(days));
-                let mut acc = Sessions::default();
-                db.visit::<rusqlite::Error>(from, Some(current.time), |r| {
-                    acc.push(&r, 0);
-                    Ok(())
-                })?;
-                let mut list = acc.finish();
-                for s in &list {
-                    let t = &mut d.totals[s.charging as usize];
-                    let ms = (s.end - s.start).num_milliseconds();
-                    t.0 += ms;
-                    t.1 = t.1.max(ms);
-                }
-                list.retain(|s| self.mode == 0 || self.mode == 1 + s.charging as usize);
-                d.count = list.len();
-                let offset = self.index.min(d.count.saturating_sub(1) / SIZE) * SIZE;
-                d.sessions = list.into_iter().skip(offset).take(SIZE).collect();
-            }
-            Page::Health => d.health = cache.update(db, current)?,
+            Page::Sessions => cache.windows[self.period.min(3)].load(db, current, self, &mut d)?,
+            Page::Health => d.health = cache.health.update(db, current)?,
             Page::Log => (d.count, d.log) = db.page(self.day, self.index, SIZE)?,
             _ => {}
         }
@@ -112,7 +157,7 @@ impl Queries {
         let (send, requests) = mpsc::channel::<(u64, Filter, Reading)>();
         let (tx, results) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut cache = HealthCache::default();
+            let mut cache = QueryCache::default();
             while let Ok(first) = requests.recv() {
                 let (id, filter, latest) = requests.try_iter().last().unwrap_or(first);
                 let result = History::reader()
@@ -190,5 +235,69 @@ mod tests {
             HealthCache::default().update(&db, &r).unwrap().days.len(),
             1
         );
+    }
+
+    #[test]
+    fn session_windows_match_replay_after_paging_clock_changes_and_expiry() {
+        let db = demo_db(&[]);
+        let mut cache = QueryCache::default();
+        let mut r = Reading::default();
+        for i in 0..=1600 {
+            r.time += Duration::minutes(match i {
+                1540 => -10,
+                1550 => 0,
+                _ => 1,
+            });
+            r.state = match i % 15 {
+                0..=7 => crate::domain::State::Discharging,
+                8..=12 => crate::domain::State::Charging,
+                _ => crate::domain::State::Full,
+            };
+            r.percent = Some(i % 90);
+            r.break_before = i % 41 == 0;
+            db.add(&r).unwrap();
+            if i >= 1438 && (i < 1460 || i % 10 == 0) {
+                for period in [0, 3] {
+                    let filter = Filter {
+                        page: Page::Sessions,
+                        period,
+                        mode: i as usize % 3,
+                        index: if i % 2 == 0 { 0 } else { 99 },
+                        ..Default::default()
+                    };
+                    let actual = filter.cached(&db, &r, &mut cache).unwrap();
+                    let reference = filter.fetch(&db, &r).unwrap();
+                    assert_eq!(actual.sessions, reference.sessions, "{i}");
+                    assert_eq!(
+                        (actual.count, actual.totals),
+                        (reference.count, reference.totals)
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn energy_requires_known_endpoints_and_excludes_sleep() {
+        let mut r = Reading {
+            state: crate::domain::State::Discharging,
+            remaining_mwh: Some(40000),
+            ..Default::default()
+        };
+        let db = demo_db(&[r.clone()]);
+        let f = Filter {
+            page: Page::Sessions,
+            ..Default::default()
+        };
+        assert_eq!(f.fetch(&db, &r).unwrap().spent_mwh, None);
+        for (dt, energy) in [(1, Some(39800)), (120, Some(37000)), (1, Some(36700))] {
+            r.time += Duration::minutes(dt);
+            r.remaining_mwh = energy;
+            db.add(&r).unwrap();
+        }
+        assert_eq!(f.fetch(&db, &r).unwrap().spent_mwh, Some(500));
+        r.time += Duration::minutes(1);
+        r.remaining_mwh = None;
+        db.add(&r).unwrap();
+        assert_eq!(f.fetch(&db, &r).unwrap().spent_mwh, None);
     }
 }

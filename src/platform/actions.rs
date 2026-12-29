@@ -104,7 +104,14 @@ pub(super) fn reset_queries() {
     QUERIES.set(None);
 }
 pub(super) fn refresh(h: HWND) {
+    // SAFETY: this is the panel owned by the current UI thread.
+    let visible = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
     VIEW.with_borrow_mut(|v| {
+        if !v.data.demo {
+            control(Control::Overview(
+                visible && v.filter.page == Page::Overview,
+            ));
+        }
         v.ticket += 1;
         v.pending = false;
         if v.filter.page == Page::Settings {

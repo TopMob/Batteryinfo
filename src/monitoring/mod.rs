@@ -8,6 +8,7 @@ use std::{
 };
 
 pub enum Control {
+    Overview(bool),
     Power,
     Devices,
     Suspend,
@@ -70,13 +71,15 @@ fn start_with(
         let mut history: Option<History> = None;
         let mut retry_week = None;
         let mut suspended = false;
+        let mut preview: Option<u64> = None;
         let mut invalidate = true;
         let mut resumed: Option<u64> = None;
         loop {
             let command = if suspended {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
-                rx.recv_timeout(Duration::from_millis(plan.due().saturating_sub(tick())))
+                let due = plan.due().min(preview.unwrap_or(u64::MAX));
+                rx.recv_timeout(Duration::from_millis(due.saturating_sub(tick())))
             };
             let now = tick();
             match command {
@@ -94,6 +97,7 @@ fn start_with(
                     send(Update::Cleared(result));
                     continue;
                 }
+                Ok(Control::Overview(visible)) => preview = visible.then_some(now),
                 Ok(Control::Suspend) => suspended = true,
                 Ok(Control::Resume) => {
                     if suspended || resumed.is_none_or(|t| now - t >= 5000) {
@@ -111,10 +115,25 @@ fn start_with(
                 Ok(Control::Power) => plan.signal(now),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if suspended || now < plan.due() {
+            let scheduled = now >= plan.due();
+            if suspended || (!scheduled && preview.is_none_or(|due| now < due)) {
                 continue;
             }
             let mut r = read(std::mem::take(&mut invalidate));
+            if preview.is_some() {
+                preview = Some(tick() + 1000);
+            }
+            // Extra panel samples must not advance recording deadlines, clear
+            // pending power notifications, or open SQLite during retry backoff.
+            if !scheduled {
+                let eta = forecast.update(&r);
+                send(Update::Poll {
+                    reading: r,
+                    saved: false,
+                    eta,
+                });
+                continue;
+            }
             let save = plan.observe(now, &mut r);
             let write = (|| -> Result<(), Box<dyn std::error::Error>> {
                 if history.is_none() {
@@ -234,6 +253,34 @@ mod tests {
         m.commands.send(Control::Suspend).unwrap();
         m.commands.send(Control::Resume).unwrap();
         assert!(matches!(next(&m), Update::History(_)));
+        assert!(matches!(next(&m), Update::Poll { saved: true, .. }));
+    }
+
+    #[test]
+    fn overview_immediate_then_each_second_without_extra_writes() {
+        let m = start_with(db, |_| Reading::default(), || {});
+        assert!(matches!(next(&m), Update::History(_)));
+        assert!(matches!(next(&m), Update::Poll { saved: true, .. }));
+        m.commands.send(Control::Overview(true)).unwrap();
+        assert!(matches!(
+            m.updates.recv_timeout(Duration::from_millis(750)),
+            Ok(Update::Poll { saved: false, .. })
+        ));
+        let start = Instant::now();
+        assert!(matches!(next(&m), Update::Poll { saved: false, .. }));
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        m.commands.send(Control::Overview(false)).unwrap();
+        assert!(matches!(
+            m.updates.recv_timeout(Duration::from_millis(1150)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        m.commands.send(Control::Suspend).unwrap();
+        m.commands.send(Control::Overview(true)).unwrap();
+        assert!(matches!(
+            m.updates.recv_timeout(Duration::from_millis(150)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        m.commands.send(Control::Resume).unwrap();
         assert!(matches!(next(&m), Update::Poll { saved: true, .. }));
     }
 }

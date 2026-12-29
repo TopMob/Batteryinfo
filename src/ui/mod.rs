@@ -10,7 +10,7 @@ mod health;
 mod pages;
 use crate::app::queries::{Details, Filter, Page, SIZE};
 use chrono::NaiveDate;
-mod format;
+pub(crate) mod format;
 mod icons;
 use icons::icon;
 
@@ -336,7 +336,17 @@ impl View {
             });
         let (title, offset, subtitle) = match self.filter.page {
             Page::Overview => ("Аккумулятор", 191., device.to_owned()),
-            Page::Sessions => ("Сеансы", 119., "Время по сохранённым замерам".into()),
+            Page::Sessions => (
+                "Сеансы",
+                119.,
+                self.details.spent_mwh.map_or_else(
+                    || "Время по сохранённым замерам".into(),
+                    |mwh| {
+                        format!("Расход за период  {:.2} Вт ч", mwh as f64 / 1000.)
+                            .replace('.', ",")
+                    },
+                ),
+            ),
             Page::Health => ("Здоровье батареи", 260., device.to_owned()),
             Page::Log => (
                 "Журнал измерений",

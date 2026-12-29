@@ -92,6 +92,9 @@ pub struct Sessions {
 }
 impl Sessions {
     pub fn push(&mut self, r: &Reading, battery: usize) {
+        self.advance(r, battery);
+    }
+    fn advance(&mut self, r: &Reading, battery: usize) -> Option<Reading> {
         let start = &mut self.start;
         let last = self.last.as_ref();
         let out = &mut self.out;
@@ -136,7 +139,7 @@ impl Sessions {
             *start = Some(r.clone());
         }
 
-        self.last = Some(r.clone());
+        self.last.replace(r.clone())
     }
     fn active(&self) -> Option<Session> {
         let a = self.start.as_ref()?;
@@ -154,6 +157,35 @@ impl Sessions {
             interrupted: false,
         })
     }
+    pub fn newest(&self) -> impl Iterator<Item = Session> + '_ {
+        self.active()
+            .into_iter()
+            .chain(self.out.iter().rev().copied())
+    }
+    // A session may end on the first reading of the opposite mode.
+    pub fn trim(&mut self, first: &Reading) {
+        let charging = first.state == State::Charging;
+        let running = charging || first.state.draining();
+        let expired = self.out.partition_point(|s| s.end < first.time);
+        self.out.drain(..expired);
+        if self
+            .out
+            .first()
+            .is_some_and(|s| s.start < first.time && (!running || s.charging != charging))
+        {
+            self.out.remove(0);
+        }
+        if let Some(s) = self.out.first_mut()
+            && s.start < first.time
+        {
+            s.start = first.time;
+            s.from = first.percent;
+            s.start_mwh = first.remaining_mwh;
+        }
+        if self.start.as_ref().is_some_and(|r| r.time < first.time) {
+            self.start = Some(first.clone());
+        }
+    }
     pub fn finish(self) -> Vec<Session> {
         let active = self.active();
         let mut out = self.out;
@@ -167,16 +199,82 @@ impl Sessions {
 #[derive(Default)]
 pub struct Recent {
     acc: Sessions,
+    history: [std::collections::VecDeque<(Session, Reading)>; 2],
     closed: std::collections::VecDeque<(Session, DateTime<FixedOffset>)>,
 }
 impl Recent {
     pub fn push(&mut self, r: &Reading) {
-        let last = self.acc.last.as_ref().map(|p| p.time);
-        self.acc.push(r, 0);
-        if let (Some(s), Some(t)) = (self.acc.out.pop(), last) {
+        let prior = self.acc.advance(r, 0);
+        if let (Some(s), Some(pack)) = (self.acc.out.pop(), prior) {
+            let t = pack.time;
+            if pace(&s).is_some() {
+                let history = &mut self.history[s.charging as usize];
+                history.push_front((s, pack));
+                history.truncate(12);
+            }
             self.closed.push_front((s, t));
             self.closed.truncate(2);
         }
+    }
+    pub fn estimate(&self, r: &Reading, live: Option<f64>) -> Option<f64> {
+        let charging = r.state == State::Charging;
+        if !charging && !r.state.draining() {
+            return None;
+        }
+        let active = self.acc.active().filter(|s| {
+            s.charging == charging
+                && self
+                    .acc
+                    .last
+                    .as_ref()
+                    .is_some_and(|p| r.same_pack(p) && (r.time == p.time || r.linked(p)))
+        });
+        let instant = live.or_else(|| trend(r, &active?));
+        let Some(p @ 0..=100) = r.percent else {
+            return instant;
+        };
+        let left = if charging { 100 - p } else { p };
+        if left == 0 {
+            return None;
+        }
+        if r.device.is_none() && r.manufacturer.is_none() && r.design_mwh.is_none() {
+            return instant;
+        }
+        let mut rates = [0.; 12];
+        let mut n = 0;
+        for (s, pack) in &self.history[charging as usize] {
+            if s.start < r.time - chrono::Duration::days(7) || s.end > r.time || !r.same_pack(pack)
+            {
+                continue;
+            }
+            // Avoid using fast bulk charging to predict the slow final few percent.
+            if charging && p >= 90 && s.to.is_none_or(|end| end < 95) {
+                continue;
+            }
+            if let Some(rate) = pace(s) {
+                rates[n] = rate;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return instant;
+        }
+        rates[..n].sort_unstable_by(f64::total_cmp);
+        let typical = (rates[n / 2] + rates[(n - 1) / 2]) * 0.5 * f64::from(left);
+        if !(1.0..=604800.).contains(&typical) {
+            return instant;
+        }
+        let Some(now) = instant else {
+            return Some(typical);
+        };
+        // Blend rates, not durations. Live measurements take over after five minutes.
+        let age = active.map_or(0, |s| (r.time - s.start).num_seconds().clamp(0, 300));
+        if age == 300 {
+            return instant;
+        }
+        let weight = (1. - age as f64 / 300.) * if n == 1 { 0.25 } else { 0.5 };
+        let prior = typical.clamp(now * 0.5, now * 2.);
+        Some(1. / ((1. - weight) / now + weight / prior))
     }
     pub fn overview(&mut self, first: &Reading, output: &mut Vec<Session>) {
         self.closed.retain(|(_, t)| *t >= first.time);
@@ -200,7 +298,16 @@ impl Recent {
         }
     }
 }
-pub fn trend(r: &Reading, s: &Session) -> Option<f64> {
+// Seconds per percentage point from a contiguous, completed interval.
+fn pace(s: &Session) -> Option<f64> {
+    let (a @ 0..=100, b @ 0..=100) = (s.from?, s.to?) else {
+        return None;
+    };
+    let delta = if s.charging { b - a } else { a - b };
+    let seconds = (s.end - s.start).num_seconds();
+    (delta >= 3 && seconds >= 600).then(|| seconds as f64 / f64::from(delta))
+}
+fn trend(r: &Reading, s: &Session) -> Option<f64> {
     let current = r.percent?;
     let change = if s.charging {
         current - s.from?
@@ -259,5 +366,62 @@ mod tests {
         assert!(s[1].interrupted);
         assert_eq!(s[2].to, Some(89));
         assert!(s[0].active);
+    }
+
+    #[test]
+    fn history_uses_only_completed_same_pack_intervals_and_fades() {
+        let mut acc = Recent::default();
+        let mut r = Reading {
+            device: Some("A".into()),
+            state: State::Discharging,
+            ..Default::default()
+        };
+        for i in 0..=20 {
+            r.time += chrono::Duration::minutes(1);
+            r.percent = Some(90 - i / 2);
+            acc.push(&r);
+        }
+        r.time += chrono::Duration::minutes(1);
+        r.break_before = true;
+        acc.push(&r);
+        assert_eq!(acc.estimate(&r, None), Some(9600.));
+        let blended = acc.estimate(&r, Some(5000.)).unwrap();
+        assert!(blended > 5000. && blended < 9600.);
+        r.break_before = false;
+        for _ in 0..5 {
+            r.time += chrono::Duration::minutes(1);
+            acc.push(&r);
+        }
+        assert_eq!(acc.estimate(&r, Some(5000.)), Some(5000.));
+        r.device = Some("B".into());
+        assert_eq!(acc.estimate(&r, None), None);
+        r.device = Some("A".into());
+        r.state = State::Charging;
+        assert_eq!(acc.estimate(&r, None), None);
+        r.state = State::Discharging;
+        r.time += chrono::Duration::days(8);
+        assert_eq!(acc.estimate(&r, None), None);
+    }
+    #[test]
+    fn charging_history_ignores_short_intervals_and_full_battery() {
+        let mut acc = Recent::default();
+        let mut r = Reading {
+            device: Some("A".into()),
+            state: State::Charging,
+            ..Default::default()
+        };
+        for i in 0..=20 {
+            r.time += chrono::Duration::minutes(1);
+            r.percent = Some(80 + i);
+            acc.push(&r);
+        }
+        r.time += chrono::Duration::hours(2);
+        r.percent = Some(96);
+        acc.push(&r);
+        assert_eq!(acc.estimate(&r, None), Some(240.));
+        r.percent = Some(100);
+        assert_eq!(acc.estimate(&r, Some(1.)), None);
+        r.percent = None;
+        assert_eq!(acc.estimate(&r, None), None);
     }
 }

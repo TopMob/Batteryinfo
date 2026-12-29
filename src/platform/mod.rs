@@ -32,6 +32,7 @@ thread_local! {
  static MONITOR:RefCell<Option<Monitor>>=const{RefCell::new(None)};
  static VIEW:RefCell<View>=RefCell::default();
  static SURFACE:RefCell<Option<Canvas>>=const{RefCell::new(None)};
+ static LAST_TIP:RefCell<Option<String>>=const{RefCell::new(None)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
  static ICON:Cell<HICON>=Cell::default();
  static BENCH:Cell<bool>=const{Cell::new(false)};
@@ -210,13 +211,22 @@ fn tray_text(d: &crate::app::Dashboard) -> String {
     } else if !d.ready {
         "Volt Получение данных…".into()
     } else {
-        format!(
-            "Volt {} {}",
-            d.latest
-                .percent
-                .map_or_else(|| "—".into(), |p| format!("{p}%")),
-            d.latest.state.name()
-        )
+        let r = &d.latest;
+        let level = r.percent.map_or(String::new(), |p| format!(" {p}%"));
+        let text = match (r.state, d.eta) {
+            (crate::domain::State::Charging, Some(t)) => {
+                format!("До полной зарядки ≈ {}", crate::ui::format::duration(t))
+            }
+            (state, Some(t)) if state.draining() => {
+                format!("До разрядки ≈ {}", crate::ui::format::duration(t))
+            }
+            (crate::domain::State::Charging, None) if r.percent == Some(100) => "Заряжен".into(),
+            (state, None) if state.draining() || state == crate::domain::State::Charging => {
+                format!("{}  Расчёт времени…", state.name())
+            }
+            _ => r.state.name().into(),
+        };
+        format!("Volt{level}  {text}")
     }
 }
 fn notify(hwnd: HWND, op: NOTIFY_ICON_MESSAGE) -> Result<()> {
@@ -230,11 +240,16 @@ fn notify(hwnd: HWND, op: NOTIFY_ICON_MESSAGE) -> Result<()> {
         ..Default::default()
     };
     let tip = VIEW.with_borrow(|v| tray_text(&v.data));
+    if op == NIM_MODIFY && LAST_TIP.with_borrow(|last| last.as_ref() == Some(&tip)) {
+        return Ok(());
+    }
     for (dest, v) in data.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
         *dest = v;
     }
     // SAFETY: shared executable icon and owner window remain valid until NIM_DELETE.
-    unsafe { Shell_NotifyIconW(op, &data).ok() }
+    let result = unsafe { Shell_NotifyIconW(op, &data).ok() };
+    LAST_TIP.set((op != NIM_DELETE && result.is_ok()).then_some(tip));
+    result
 }
 fn menu(h: HWND) -> Result<()> {
     // SAFETY: the popup is owned here and released even if population fails.
@@ -283,6 +298,7 @@ fn open(h: HWND) {
     redraw(h)
 }
 fn hide(h: HWND) {
+    control(Control::Overview(false));
     // SAFETY: retain the tray owner but drop device resources after hiding.
     unsafe {
         let _ = ShowWindow(h, SW_HIDE);
@@ -351,6 +367,13 @@ unsafe extern "system" fn callback(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     // SAFETY: only use the callback's window, no RefCell borrows cross Win32 calls.
     unsafe {
         if msg == WM_PAINT {
+            let _ = MONITOR.try_with(|m| {
+                if let Ok(owner) = m.try_borrow()
+                    && let Some(worker) = owner.as_ref()
+                {
+                    let _ = worker.commands.send(Control::Overview(false));
+                }
+            });
             let _ = ValidateRect(Some(h), None);
             let _ = ShowWindow(h, SW_HIDE);
             let _ = SURFACE.try_with(|s| {
@@ -730,6 +753,13 @@ mod tests {
             saved: true,
             eta: None,
         });
-        assert_eq!(tray_text(&d), "Volt 99% Зарядка");
+        assert!(tray_text(&d).contains("Расчёт времени"));
+        d.eta = Some(180.);
+        assert_eq!(tray_text(&d), "Volt 99%  До полной зарядки ≈ 3 мин");
+        d.latest.state = crate::domain::State::Discharging;
+        d.eta = Some(3900.);
+        assert_eq!(tray_text(&d), "Volt 99%  До разрядки ≈ 1 ч 05 мин");
+        d.latest.state = crate::domain::State::Full;
+        assert_eq!(tray_text(&d), "Volt 99%  Заряжен");
     }
 }

@@ -1,0 +1,26 @@
+name: Собрать Volt
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Сборка Windows x64
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable-x86_64-pc-windows-msvc build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Volt-Windows-x64
+          path: target/release/Volt.exe
+          if-no-files-found: error

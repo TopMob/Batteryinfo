@@ -60,7 +60,7 @@ impl Dashboard {
                     self.rows.push(reading.clone());
                     self.recent.overview(&self.rows[0], &mut self.sessions);
                 }
-                self.eta = eta.or_else(|| analytics::trend(&reading, self.sessions.first()?));
+                self.eta = self.recent.estimate(&reading, eta);
                 self.latest = reading;
                 self.ready = true;
             }
