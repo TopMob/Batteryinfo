@@ -12,3 +12,4 @@ binfo/
 dist/
 *.zip
 !/Volt Windows x64.zip
+/target/

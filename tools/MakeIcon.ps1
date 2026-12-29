@@ -56,7 +56,7 @@ function New-VoltIconFrame([int]$Size) {
 
 $sizes = 16, 20, 24, 32, 48, 64, 128, 256
 $frames = foreach ($size in $sizes) { New-VoltIconFrame $size }
-$path = Join-Path $PSScriptRoot '..\src\Volt\Volt.ico'
+$path = Join-Path $PSScriptRoot '..\assets\Volt.ico'
 $writer = [BinaryWriter]::new([File]::Create($path))
 try {
     # ICONDIR followed by one ICONDIRENTRY per RGBA PNG frame.
