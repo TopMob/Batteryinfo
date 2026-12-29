@@ -156,6 +156,7 @@ pub(super) fn write(
     )?;
     let sessions = acc.finish();
     for charge in [false, true] {
+        let mut energy = crate::analytics::energy::Consumption::default();
         let mut ms = 0;
         let mut measured = 0;
         let mut singles = 0;
@@ -163,6 +164,7 @@ pub(super) fn write(
             if s.start == s.end {
                 singles += 1
             } else {
+                energy.observe(s);
                 measured += 1;
                 ms += (s.end - s.start).num_milliseconds()
             }
@@ -181,6 +183,15 @@ pub(super) fn write(
                 "Разрядка"
             }
         )?;
+        if let Some((mwh, mw)) = energy.totals() {
+            writeln!(
+                out,
+                "Энергия {}{:.3} Вт ч, средняя мощность {:.2} Вт.",
+                if energy.estimated { "≈ " } else { "" },
+                mwh / 1000.,
+                mw / 1000.
+            )?;
+        }
     }
     writeln!(
         out,

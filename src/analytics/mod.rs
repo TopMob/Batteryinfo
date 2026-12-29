@@ -1,6 +1,9 @@
 use crate::domain::{Reading, State};
 use chrono::{DateTime, FixedOffset};
 
+pub mod adaptive;
+// Frozen baseline for walk-forward comparisons against de8d4fb.
+#[cfg(test)]
 #[derive(Default)]
 pub struct Forecast {
     last: Option<Reading>,
@@ -10,6 +13,7 @@ pub struct Forecast {
     average: f64,
     weight: f64,
 }
+#[cfg(test)]
 impl Forecast {
     pub fn update(&mut self, r: &Reading) -> Option<f64> {
         let valid = |s: f64| (s > 0. && s <= 604800.).then_some(s);
@@ -70,10 +74,13 @@ pub struct Session {
     pub to: Option<i32>,
     pub start_mwh: Option<i32>,
     pub end_mwh: Option<i32>,
+    full: Option<i32>,
+    pub(super) integral: energy::Integral,
     pub battery: usize,
     pub active: bool,
     pub interrupted: bool,
 }
+pub mod energy;
 pub mod health;
 #[cfg(test)]
 pub fn sessions(rows: &[Reading]) -> Vec<Session> {
@@ -89,6 +96,7 @@ pub struct Sessions {
     start: Option<Reading>,
     last: Option<Reading>,
     battery: usize,
+    integral: energy::Integral,
 }
 impl Sessions {
     pub fn push(&mut self, r: &Reading, battery: usize) {
@@ -119,6 +127,9 @@ impl Sessions {
                 } else {
                     b
                 };
+                if end.time > b.time {
+                    self.integral.add(b, end, charging);
+                }
                 out.push(Session {
                     charging,
                     start: a.time,
@@ -128,13 +139,18 @@ impl Sessions {
                     battery: self.battery,
                     start_mwh: a.remaining_mwh,
                     end_mwh: end.remaining_mwh,
+                    full: a.full_mwh,
+                    integral: self.integral,
                     active: false,
                     interrupted,
                 });
                 *start = None;
+            } else {
+                self.integral.add(b, r, charging);
             }
         }
         if (r.state.draining() || r.state == State::Charging) && start.is_none() {
+            self.integral = Default::default();
             self.battery = battery;
             *start = Some(r.clone());
         }
@@ -152,6 +168,8 @@ impl Sessions {
             to: b.percent,
             start_mwh: a.remaining_mwh,
             end_mwh: b.remaining_mwh,
+            full: a.full_mwh,
+            integral: self.integral,
             battery: self.battery,
             active: true,
             interrupted: false,
@@ -181,9 +199,20 @@ impl Sessions {
             s.start = first.time;
             s.from = first.percent;
             s.start_mwh = first.remaining_mwh;
+            s.full = first.full_mwh;
+            s.integral = if s.start == s.end {
+                Default::default()
+            } else {
+                energy::Integral::clipped()
+            };
         }
         if self.start.as_ref().is_some_and(|r| r.time < first.time) {
             self.start = Some(first.clone());
+            self.integral = if self.last.as_ref().is_some_and(|p| p.time == first.time) {
+                Default::default()
+            } else {
+                energy::Integral::clipped()
+            };
         }
     }
     pub fn finish(self) -> Vec<Session> {
@@ -280,6 +309,11 @@ impl Recent {
         self.closed.retain(|(_, t)| *t >= first.time);
         if self.acc.start.as_ref().is_some_and(|s| s.time < first.time) {
             self.acc.start = Some(first.clone());
+            self.acc.integral = if self.acc.last.as_ref().is_some_and(|p| p.time == first.time) {
+                Default::default()
+            } else {
+                energy::Integral::clipped()
+            };
         }
         output.clear();
         output.extend(
@@ -294,6 +328,12 @@ impl Recent {
                 s.start = first.time;
                 s.from = first.percent;
                 s.start_mwh = first.remaining_mwh;
+                s.full = first.full_mwh;
+                s.integral = if s.start == s.end {
+                    Default::default()
+                } else {
+                    energy::Integral::clipped()
+                };
             }
         }
     }
@@ -425,3 +465,6 @@ mod tests {
         assert_eq!(acc.estimate(&r, None), None);
     }
 }
+
+#[cfg(test)]
+mod replay;

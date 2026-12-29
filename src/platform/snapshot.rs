@@ -38,7 +38,8 @@ pub fn snapshots(live: bool) -> Result<()> {
                     if live {
                         let mut reader = battery::Reader::default();
                         let reading = reader.read();
-                        let eta = crate::analytics::Forecast::default().update(&reading);
+                        let eta = crate::analytics::adaptive::Predictor::default()
+                            .update(&reading, false);
                         view.data = crate::app::Dashboard::default();
                         view.data.apply(crate::monitoring::Update::Poll {
                             reading,

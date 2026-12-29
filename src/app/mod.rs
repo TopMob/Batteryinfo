@@ -13,17 +13,22 @@ pub struct Dashboard {
     pub rows: Vec<Reading>,
     pub sessions: Vec<Session>,
     recent: analytics::Recent,
+    pub wear: analytics::health::Wear,
     pub history_error: Option<String>,
     pub eta: Option<f64>,
+    pub quality: analytics::adaptive::Quality,
     pub error: Option<String>,
     pub ready: bool,
 }
 impl Dashboard {
     fn rebuild(&mut self) {
         self.recent = analytics::Recent::default();
+        self.wear = Default::default();
         for r in &self.rows {
             self.recent.push(r);
+            self.wear.record(r);
         }
+        self.wear.refresh();
         self.sessions.clear();
         if let Some(first) = self.rows.first() {
             self.recent.overview(first, &mut self.sessions);
@@ -57,10 +62,20 @@ impl Dashboard {
                         }
                     }
                     self.recent.push(&reading);
+                    self.wear.record(&reading);
+                    self.wear.refresh();
                     self.rows.push(reading.clone());
                     self.recent.overview(&self.rows[0], &mut self.sessions);
                 }
-                self.eta = self.recent.estimate(&reading, eta);
+                self.quality = eta.quality;
+                self.eta = if matches!(
+                    self.quality,
+                    analytics::adaptive::Quality::Stalled | analytics::adaptive::Quality::Starting
+                ) {
+                    None
+                } else {
+                    eta.seconds.or_else(|| self.recent.estimate(&reading, None))
+                };
                 self.latest = reading;
                 self.ready = true;
             }
@@ -114,7 +129,9 @@ impl Dashboard {
             .collect();
         let mut latest = rows.last().unwrap().clone();
         latest.rate_mw = Some(11800);
-        let eta = analytics::Forecast::default().update(&latest);
+        let eta = analytics::adaptive::Predictor::default()
+            .update(&latest, false)
+            .seconds;
         let mut data = Self {
             demo: true,
             ready: true,
@@ -143,7 +160,7 @@ mod tests {
         d.apply(Update::Poll {
             reading: r,
             saved: false,
-            eta: None,
+            eta: Default::default(),
         });
         assert_eq!(d.rows.last().unwrap().percent, Some(79));
         assert_eq!(d.latest.percent, Some(80));
@@ -166,7 +183,7 @@ mod tests {
             d.apply(Update::Poll {
                 reading: r.clone(),
                 saved: true,
-                eta: None,
+                eta: Default::default(),
             });
             if !(100..10079).contains(&i) {
                 let all = analytics::sessions(&d.rows);
@@ -190,7 +207,7 @@ mod tests {
             d.apply(Update::Poll {
                 reading: r.clone(),
                 saved: true,
-                eta: None,
+                eta: Default::default(),
             });
         }
         assert_eq!(d.sessions, analytics::sessions(&d.rows));

@@ -1,5 +1,9 @@
 mod sampling;
-use crate::{analytics::Forecast, domain::Reading, storage::History};
+use crate::{
+    analytics::adaptive::{Estimate, Predictor, Profile},
+    domain::Reading,
+    storage::History,
+};
 use sampling::Plan;
 use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -9,6 +13,7 @@ use std::{
 
 pub enum Control {
     Overview(bool),
+    Seed(Box<Profile>),
     Power,
     Devices,
     Suspend,
@@ -21,7 +26,7 @@ pub enum Update {
     Poll {
         reading: Reading,
         saved: bool,
-        eta: Option<f64>,
+        eta: Estimate,
     },
     HistoryFailed(String),
     Failed(String),
@@ -49,7 +54,28 @@ pub fn start(
     read: impl FnMut(bool) -> Reading + Send + 'static,
     notify: impl Fn() + Send + 'static,
 ) -> Monitor {
-    start_with(open, read, notify)
+    let through = chrono::Local::now().fixed_offset();
+    let monitor = start_with(open, read, notify);
+    let commands = monitor.commands.clone();
+    // Read a consistent snapshot off both the writer and window threads.
+    thread::spawn(move || {
+        let Ok(db) = History::reader() else { return };
+        let mut replay = Predictor::default();
+        if db
+            .visit::<rusqlite::Error>(
+                Some(through - chrono::Duration::days(90)),
+                Some(through),
+                |r| {
+                    replay.update(&r, true);
+                    Ok(())
+                },
+            )
+            .is_ok()
+        {
+            let _ = commands.send(Control::Seed(Box::new(replay.profile())));
+        }
+    });
+    monitor
 }
 fn start_with(
     open: impl Fn() -> Result<History, Box<dyn std::error::Error>> + Send + 'static,
@@ -67,7 +93,8 @@ fn start_with(
         let epoch = Instant::now();
         let tick = || epoch.elapsed().as_millis() as u64;
         let mut plan = Plan::start(0);
-        let mut forecast = Forecast::default();
+        let mut forecast = Predictor::default();
+        let mut accept_seed = true;
         let mut history: Option<History> = None;
         let mut retry_week = None;
         let mut suspended = false;
@@ -84,6 +111,11 @@ fn start_with(
             let now = tick();
             match command {
                 Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Control::Seed(profile)) => {
+                    if accept_seed {
+                        forecast.seed(*profile);
+                    }
+                }
                 Ok(Control::Clear) => {
                     let result = history
                         .as_ref()
@@ -92,7 +124,8 @@ fn start_with(
                     if result.is_ok() {
                         retry_week = None;
                         plan = Plan::start(now + 60000);
-                        forecast = Forecast::default();
+                        forecast = Predictor::default();
+                        accept_seed = false;
                     }
                     send(Update::Cleared(result));
                     continue;
@@ -105,7 +138,7 @@ fn start_with(
                         plan = Plan::start(now);
                         suspended = false;
                         resumed = Some(now);
-                        forecast = Forecast::default();
+                        forecast.interrupt();
                     }
                 }
                 Ok(Control::Devices) => {
@@ -126,7 +159,7 @@ fn start_with(
             // Extra panel samples must not advance recording deadlines, clear
             // pending power notifications, or open SQLite during retry backoff.
             if !scheduled {
-                let eta = forecast.update(&r);
+                let eta = forecast.update(&r, false);
                 send(Update::Poll {
                     reading: r,
                     saved: false,
@@ -159,7 +192,7 @@ fn start_with(
                 }
                 Ok(())
             })();
-            let eta = forecast.update(&r);
+            let eta = forecast.update(&r, save && write.is_ok());
             let failed = write.err();
             send(Update::Poll {
                 reading: r,
@@ -170,7 +203,7 @@ fn start_with(
                 send(Update::Failed(err.to_string()));
                 history = None;
                 plan = Plan::start(tick() + 15000);
-                forecast = Forecast::default();
+                forecast.interrupt();
             }
         }
     });

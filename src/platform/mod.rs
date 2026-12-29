@@ -220,13 +220,28 @@ fn tray_text(d: &crate::app::Dashboard) -> String {
             (state, Some(t)) if state.draining() => {
                 format!("До разрядки ≈ {}", crate::ui::format::duration(t))
             }
+            (_, None) if d.quality == crate::analytics::adaptive::Quality::Stalled => {
+                "Заряд не растёт".into()
+            }
             (crate::domain::State::Charging, None) if r.percent == Some(100) => "Заряжен".into(),
             (state, None) if state.draining() || state == crate::domain::State::Charging => {
                 format!("{}  Расчёт времени…", state.name())
             }
             _ => r.state.name().into(),
         };
-        format!("Volt{level}  {text}")
+        let hint = if d.eta.is_some()
+            && (r.state.draining() || r.state == crate::domain::State::Charging)
+        {
+            use crate::analytics::adaptive::Quality;
+            match d.quality {
+                Quality::High => "\nУверенность высокая",
+                Quality::Medium => "\nУверенность средняя",
+                _ => "\nУверенность низкая",
+            }
+        } else {
+            ""
+        };
+        format!("Volt{level}  {text}{hint}")
     }
 }
 fn notify(hwnd: HWND, op: NOTIFY_ICON_MESSAGE) -> Result<()> {
@@ -751,14 +766,20 @@ mod tests {
                 ..Default::default()
             },
             saved: true,
-            eta: None,
+            eta: Default::default(),
         });
         assert!(tray_text(&d).contains("Расчёт времени"));
         d.eta = Some(180.);
-        assert_eq!(tray_text(&d), "Volt 99%  До полной зарядки ≈ 3 мин");
+        assert_eq!(
+            tray_text(&d),
+            "Volt 99%  До полной зарядки ≈ 3 мин\nУверенность низкая"
+        );
         d.latest.state = crate::domain::State::Discharging;
         d.eta = Some(3900.);
-        assert_eq!(tray_text(&d), "Volt 99%  До разрядки ≈ 1 ч 05 мин");
+        assert_eq!(
+            tray_text(&d),
+            "Volt 99%  До разрядки ≈ 1 ч 05 мин\nУверенность низкая"
+        );
         d.latest.state = crate::domain::State::Full;
         assert_eq!(tray_text(&d), "Volt 99%  Заряжен");
     }

@@ -342,8 +342,13 @@ impl View {
                 self.details.spent_mwh.map_or_else(
                     || "Время по сохранённым замерам".into(),
                     |mwh| {
-                        format!("Расход за период  {:.2} Вт ч", mwh as f64 / 1000.)
-                            .replace('.', ",")
+                        format!(
+                            "Расход {}{:.2} Вт ч   В среднем {:.2} Вт",
+                            if self.details.estimated { "≈ " } else { "" },
+                            mwh as f64 / 1000.,
+                            self.details.mean_mw.unwrap_or_default() / 1000.
+                        )
+                        .replace('.', ",")
                     },
                 ),
             ),
@@ -428,8 +433,10 @@ impl View {
         g.stroke(&arc(1.), 9., rgba(WHITE, 54))?;
         let r = &self.data.latest;
         let health = self.filter.page == Page::Health;
+        let smoothed = self.data.wear.estimate(r);
+        let condition = smoothed.or_else(|| r.health());
         let progress = if health {
-            r.health()
+            condition
         } else {
             r.percent.map(f64::from)
         };
@@ -439,7 +446,7 @@ impl View {
         let percent =
             |v: Option<f64>| v.map_or("—".into(), |x| format!("{x:.1}%").replace('.', ","));
         let level = if health {
-            percent(r.health())
+            percent(condition)
         } else {
             format::pct(r.percent)
         };
@@ -488,7 +495,7 @@ impl View {
             Left,
         )?;
         let detail = if health {
-            format!("Износ  {}", percent(r.health().map(|h| (100. - h).max(0.))))
+            format!("Износ  {}", percent(condition.map(|h| (100. - h).max(0.))))
         } else {
             format::detail(&self.data)
         };
@@ -505,7 +512,11 @@ impl View {
             Left,
         )?;
         let stamp = if health {
-            "От заводской ёмкости".into()
+            if smoothed.is_some() {
+                "Медиана за неделю".into()
+            } else {
+                "От заводской ёмкости".into()
+            }
         } else if self.data.error.is_some() {
             "Повтор записи через 15 с".into()
         } else if self.data.history_error.is_some() {
@@ -573,8 +584,7 @@ impl View {
                 (
                     "heart",
                     "Здоровье",
-                    r.health()
-                        .map_or_else(|| "—".into(), |v| format!("{v:.1}%").replace('.', ",")),
+                    condition.map_or_else(|| "—".into(), |v| format!("{v:.1}%").replace('.', ",")),
                     GREEN,
                 ),
             ]

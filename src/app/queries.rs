@@ -38,6 +38,8 @@ impl Default for Filter {
 pub struct Details {
     pub sessions: Vec<Session>,
     pub spent_mwh: Option<i64>,
+    pub mean_mw: Option<f64>,
+    pub estimated: bool,
     pub totals: [(i64, i64); 2],
     pub health: Health,
     pub log: Vec<Reading>,
@@ -90,31 +92,48 @@ impl SessionWindow {
                 Some(r) => self.sessions.push(&r, 0),
                 None => self.sessions = Sessions::default(),
             })?;
-        if let Some(r) = first {
-            self.sessions.trim(&r);
+        if let Some(r) = &first {
+            self.sessions.trim(r);
         } else if from.is_some() {
             self.sessions = Sessions::default();
         }
         self.cursor = Some((id, current.time));
         let include = |s: &Session| filter.mode == 0 || filter.mode == 1 + s.charging as usize;
-        let mut complete = true;
-        for s in self.sessions.newest() {
+        let mut energy = crate::analytics::energy::Consumption::default();
+        for mut s in self.sessions.newest() {
             let t = &mut d.totals[s.charging as usize];
             let ms = (s.end - s.start).num_milliseconds();
             t.0 += ms;
             t.1 = t.1.max(ms);
             if !s.charging && ms > 0 {
-                match (s.start_mwh, s.end_mwh) {
-                    (Some(a), Some(b)) if a >= b && b >= 0 => {
-                        *d.spent_mwh.get_or_insert(0) += i64::from(a - b)
-                    }
-                    _ => complete = false,
+                // Only the oldest session can cross the rolling window boundary.
+                // Reintegrate that range only if the capacity counter is unusable.
+                if first
+                    .as_ref()
+                    .is_some_and(|p| p.time == s.start && p.rate_mw.is_some())
+                    && s.integral.unavailable()
+                    && s.net_mwh().is_none_or(|v| v == 0.)
+                {
+                    let mut previous = None;
+                    s.integral = Default::default();
+                    db.visit::<rusqlite::Error>(Some(s.start), Some(s.end), |row| {
+                        if let Some(ref p) = previous
+                            && row.linked(p)
+                        {
+                            s.integral.add(p, &row, false);
+                        }
+                        previous = Some(row);
+                        Ok(())
+                    })?;
                 }
+                energy.observe(&s);
             }
             d.count += usize::from(include(&s));
         }
-        if !complete {
-            d.spent_mwh = None;
+        if let Some((mwh, mw)) = energy.totals() {
+            d.spent_mwh = Some(mwh.round() as i64);
+            d.mean_mw = Some(mw);
+            d.estimated = energy.estimated;
         }
         let offset = filter.index.min(d.count.saturating_sub(1) / SIZE) * SIZE;
         d.sessions = self
@@ -299,5 +318,32 @@ mod tests {
         r.remaining_mwh = None;
         db.add(&r).unwrap();
         assert_eq!(f.fetch(&db, &r).unwrap().spent_mwh, None);
+    }
+
+    #[test]
+    fn clipped_energy_reintegrates_only_visible_minutes() {
+        let mut r = Reading {
+            state: crate::domain::State::Discharging,
+            rate_mw: Some(-12000),
+            ..Default::default()
+        };
+        let db = demo_db(&[]);
+        let mut cache = QueryCache::default();
+        let f = Filter {
+            page: Page::Sessions,
+            period: 0,
+            ..Default::default()
+        };
+        for i in 0..=1442 {
+            db.add(&r).unwrap();
+            if i >= 1440 {
+                let d = f.cached(&db, &r, &mut cache).unwrap();
+                assert!(d.estimated);
+                assert_eq!(d.spent_mwh, Some(288000));
+                assert_eq!(d.mean_mw, Some(12000.));
+                assert_eq!(d.spent_mwh, f.fetch(&db, &r).unwrap().spent_mwh);
+            }
+            r.time += Duration::minutes(1);
+        }
     }
 }

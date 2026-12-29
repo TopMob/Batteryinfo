@@ -51,6 +51,7 @@ pub fn detail(d: &Dashboard) -> String {
         State::PluggedIn => "Без зарядки".into(),
         State::NoBattery => "Проверьте подключение".into(),
         State::Unknown => "Ожидание данных".into(),
+        _ if d.quality == crate::analytics::adaptive::Quality::Stalled => "Заряд не растёт".into(),
         _ if r.critical => "Критический заряд".into(),
         _ if d.eta.is_some() => format!(
             "{}  ≈  {}",

@@ -68,6 +68,60 @@ impl Health {
         }
     }
 }
+// One vote per observed hour, so a burst of events cannot bias wear.
+#[derive(Default)]
+pub struct Wear {
+    pack: Option<Reading>,
+    hours: BTreeMap<i64, i32>,
+    value: Option<f64>,
+}
+impl Wear {
+    pub fn record(&mut self, r: &Reading) {
+        if r.state == State::NoBattery {
+            return;
+        }
+        if self.pack.as_ref().is_none_or(|p| !p.same_pack(r)) {
+            self.hours.clear();
+            self.value = None;
+            self.pack = Some(r.clone());
+        }
+        let hour = r.time.timestamp().div_euclid(3600);
+        while self
+            .hours
+            .first_key_value()
+            .is_some_and(|(&h, _)| h <= hour - 168)
+        {
+            self.hours.pop_first();
+        }
+        if let (Some(full @ 1..), Some(design @ 1..)) = (r.full_mwh, r.design_mwh)
+            && f64::from(full) <= 1.5 * f64::from(design)
+        {
+            self.hours.insert(hour, full);
+        }
+    }
+    pub fn refresh(&mut self) {
+        self.value = None;
+        if self.hours.len() < 3 {
+            return;
+        }
+        let Some(design @ 1..) = self.pack.as_ref().and_then(|r| r.design_mwh) else {
+            return;
+        };
+        let mut points: Vec<_> = self.hours.values().copied().collect();
+        points.sort_unstable();
+        let n = points.len();
+        self.value = Some(
+            50. * (f64::from(points[n / 2]) + f64::from(points[(n - 1) / 2])) / f64::from(design),
+        );
+    }
+    pub fn estimate(&self, r: &Reading) -> Option<f64> {
+        if r.state == State::NoBattery || r.health().is_none() || !self.pack.as_ref()?.same_pack(r)
+        {
+            return None;
+        }
+        self.value
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +146,31 @@ mod tests {
         assert_eq!(h.days.values().next().unwrap().value, 50000);
         assert_eq!(h.records.0[0][1].unwrap().time, a.time);
         assert_eq!(h.records.0[1][0].unwrap().time, b.time);
+    }
+
+    #[test]
+    fn median_wear_preserves_original_and_ignores_event_bursts() {
+        let mut wear = Wear::default();
+        let mut r = Reading {
+            full_mwh: Some(45000),
+            design_mwh: Some(50000),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            r.time += chrono::Duration::hours(1);
+            wear.record(&r);
+        }
+        r.time += chrono::Duration::hours(1);
+        r.full_mwh = Some(30000);
+        for _ in 0..50 {
+            wear.record(&r);
+        }
+        wear.refresh();
+        assert_eq!(wear.estimate(&r), Some(90.));
+        assert_eq!(r.health(), Some(60.));
+        r.time += chrono::Duration::days(8);
+        wear.record(&r);
+        wear.refresh();
+        assert_eq!(wear.estimate(&r), None);
     }
 }
